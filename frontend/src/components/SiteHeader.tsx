@@ -94,6 +94,7 @@ export function SiteHeader({ right }: { right?: React.ReactNode } = {}) {
             {link("/", "Jobs")}
             {link("/applications", "Applications")}
             {link("/trends", "Trends")}
+            {link("/status", "Status")}
             <a href="#/account" aria-current={route === "/account" ? "page" : undefined} className="btn btn-sm shrink-0">
               Account
             </a>

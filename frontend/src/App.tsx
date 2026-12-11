@@ -17,6 +17,7 @@ const AuthPage = lazy(() => import("./account/AuthPage"));
 const AccountPage = lazy(() => import("./account/AccountPage"));
 const ApplicationsPage = lazy(() => import("./autofill/ApplicationsPage"));
 const TrendsPage = lazy(() => import("./trends/TrendsPage"));
+const StatusPage = lazy(() => import("./status/StatusPage"));
 
 const LOGO_DEV_PUBLIC_KEY = import.meta.env.VITE_LOGO_DEV_PUBLIC_KEY;
 
@@ -101,6 +102,7 @@ const PAGES: Record<string, React.LazyExoticComponent<() => React.JSX.Element>> 
   "/account": AccountPage,
   "/applications": ApplicationsPage,
   "/trends": TrendsPage,
+  "/status": StatusPage,
 };
 
 // Pages reachable while signed out; everything else needs an account.
