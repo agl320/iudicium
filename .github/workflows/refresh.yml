@@ -1,47 +1,160 @@
 name: Refresh Job Postings
 
+# One run = one database prepare step, then one job per connector (greenhouse,
+# workday, lever, ...) in parallel, then a "next" job that starts the
+# following run when the interval is up.
+#
+# Why the self-scheduling: GitHub's cron scheduler drops most runs on busy
+# hours (here it started 1-4 of the 48 runs a day). The cron below is now
+# only a watchdog that restarts the chain if it ever stops.
+#
+# Repository variables (Settings > Secrets and variables > Actions > Variables):
+#   POLL_INTERVAL_MINUTES  minutes between run starts (default 30)
+#   POLL_CHAIN             set to "off" to stop self-scheduling (cron only)
+
 on:
   schedule:
-    # Every 30 minutes. Offset from :00/:30, when GitHub's scheduler is busiest.
     - cron: '7,37 * * * *'
-  # Allow manual trigger from Actions tab
   workflow_dispatch:
+    inputs:
+      chain:
+        description: 'Schedule the next run when this one finishes'
+        type: boolean
+        default: true
 
-# Never run two refreshes at once; a slow run delays the next one instead.
+# One run at a time. A run queued while another is going waits; if a second
+# one queues, the older queued run is dropped, so the chain never doubles up.
 concurrency:
   group: refresh-job-postings
   cancel-in-progress: false
 
+permissions:
+  contents: read
+
 jobs:
-  refresh-jobs:
+  prepare:
+    name: Prepare database
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-
+    timeout-minutes: 10
+    outputs:
+      groups: ${{ steps.plan.outputs.groups }}
+      started: ${{ steps.plan.outputs.started }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - name: Note start time
+        id: start
+        run: echo "started=$(date +%s)" >> "$GITHUB_OUTPUT"
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: Install dependencies
+      - run: pip install -r requirements.txt
+
+      - name: Plan connector jobs
+        id: plan
         run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+          echo "groups=$(python -m backend --groups)" >> "$GITHUB_OUTPUT"
+          echo "started=${{ steps.start.outputs.started }}" >> "$GITHUB_OUTPUT"
 
-      - name: Run tests
-        run: python -m unittest discover -s tests -t .
+      # Tables/views, re-classification after track changes, old health rows.
+      # A failure here is reported but does not stop the connector jobs.
+      - name: Database housekeeping
+        continue-on-error: true
+        env:
+          DATABASE_SESSION_POOLER_URL: ${{ secrets.DATABASE_SESSION_POOLER_URL }}
+        run: python -m backend --housekeeping
 
-      - name: Run pollers
+  poll:
+    name: ${{ matrix.provider }} (${{ matrix.boards }})
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.prepare.outputs.groups) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+
+      - run: pip install -r requirements.txt
+
+      # Fails only when every board of this connector failed (connector
+      # down). Single failing or empty boards show as warnings on the run.
+      - name: Poll ${{ matrix.provider }}
         env:
           DATABASE_SESSION_POOLER_URL: ${{ secrets.DATABASE_SESSION_POOLER_URL }}
           DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           LOGO_DEV_PUBLIC_KEY: ${{ secrets.LOGO_DEV_PUBLIC_KEY }}
-        run: |
-          python -m backend
+        run: python -m backend --provider "${{ matrix.provider }}" --skip-setup --skip-backfill --fail-when-down
 
-      - name: Log completion
-        run: echo "Job postings refresh completed at $(date)"
+  # Tests run alongside polling instead of gating it: a broken test should not
+  # stop postings from being collected.
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+          cache: 'pip'
+      - run: pip install -r requirements.txt
+      - run: python -m unittest discover -s tests -t .
+
+  next:
+    name: Schedule next run
+    needs: [prepare, poll]
+    if: >-
+      always() &&
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      vars.POLL_CHAIN != 'off' &&
+      (github.event_name != 'workflow_dispatch' || inputs.chain)
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    permissions:
+      actions: write   # start the next run, keep the workflow enabled
+      contents: write  # keepalive commit
+    env:
+      GH_TOKEN: ${{ github.token }}
+      INTERVAL: ${{ vars.POLL_INTERVAL_MINUTES || 30 }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # GitHub disables scheduled workflows after 60 days without a commit
+      # (that caused the Jul 14 - Aug 6 and Oct 10 - Oct 24 outages), and a
+      # disabled workflow cannot start runs at all. An empty commit every 50
+      # quiet days prevents it. [skip netlify] avoids a site rebuild.
+      - name: Keep the workflow enabled
+        run: |
+          last=$(git log -1 --format=%ct)
+          age_days=$(( ( $(date +%s) - last ) / 86400 ))
+          echo "Last commit $age_days day(s) ago."
+          if [ "$age_days" -ge 50 ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep scheduled polling enabled [skip netlify]"
+            git push
+          fi
+          gh api --method PUT "repos/${{ github.repository }}/actions/workflows/refresh.yml/enable" || true
+
+      - name: Wait for the next slot
+        run: |
+          started=${{ needs.prepare.outputs.started || 0 }}
+          [ "$started" -gt 0 ] || started=$(date +%s)
+          wait=$(( started + INTERVAL * 60 - $(date +%s) ))
+          if [ "$wait" -gt 0 ]; then
+            echo "Next run in $(( wait / 60 )) min."
+            sleep "$wait"
+          fi
+
+      - name: Start next run
+        run: gh workflow run refresh.yml --ref "${{ github.ref_name }}" -f chain=true

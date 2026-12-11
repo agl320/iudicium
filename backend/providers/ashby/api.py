@@ -130,8 +130,11 @@ class AshbyAPIClient:
         postings: list[JobPosting] = []
         seen_ids: set[str] = set()
 
-        data = decoded.get("data", {})
-        job_board = data.get("jobBoard", {})
+        data = decoded.get("data") or {}
+        job_board = data.get("jobBoard")
+        if job_board is None:
+            # Ashby answers unknown boards with jobBoard: null, not a 404.
+            raise self.error_cls(f"Ashby board not found: {board or company}")
         job_postings = job_board.get("jobPostings", [])
 
         if not isinstance(job_postings, list):

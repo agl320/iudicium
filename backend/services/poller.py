@@ -5,6 +5,7 @@ import logging
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from time import monotonic
 
 from backend.config.loader import AppConfig, Company, Track
@@ -15,6 +16,7 @@ from backend.services.classifier import (
     match_track,
     rules_fingerprint,
 )
+from backend.services import health
 from backend.services.details import enrich
 from backend.services.discord import send_discord_notification
 from backend.services.job_store import JobPostingStore
@@ -66,14 +68,21 @@ class Poller:
     Discord notifications for the new ones."""
 
     def __init__(
-        self, config: AppConfig, *, dry_run: bool = False, sample_size: int | None = 5
+        self,
+        config: AppConfig,
+        *,
+        dry_run: bool = False,
+        sample_size: int | None = 5,
+        create_schema: bool = True,
     ) -> None:
         self.config = config
         self.settings = config.settings
         self.tracks = config.tracks
         self.dry_run = dry_run
         self.sample_size = sample_size  # postings kept for the dry-run listing (None = all)
-        self.store = None if dry_run else JobPostingStore()
+        # create_schema=False: a setup step already ran (parallel connector
+        # jobs must not all race to alter the schema at start-up).
+        self.store = None if dry_run else JobPostingStore(create_schema=create_schema)
         install_request_counter()
         configure_throttle(self.settings.per_host_concurrency, self.settings.per_host_interval_seconds)
 
@@ -181,9 +190,13 @@ class Poller:
             await asyncio.sleep(DISCORD_DELAY_SECONDS)
         return sent
 
-    async def run(self, companies: list[Company] | None = None) -> list[CompanyResult]:
+    async def run(
+        self, companies: list[Company] | None = None, *, backfill: bool = True
+    ) -> list[CompanyResult]:
         targets = companies if companies is not None else list(self.config.enabled_companies)
-        self.backfill()
+        started_at = datetime.now(timezone.utc)
+        if backfill:
+            self.backfill()
 
         semaphore = asyncio.Semaphore(max(1, self.settings.concurrency))
         results = list(
@@ -213,6 +226,10 @@ class Poller:
                     again.error = f"{again.error} (also failed on retry)"
                 results[i] = again
 
+
+        if self.store is not None:
+            providers = {c.name: c.provider for c in targets}
+            await asyncio.to_thread(health.record, self.store, results, providers, started_at)
 
         if not self.dry_run:
             pending = [p for result in results for p in result.to_notify]

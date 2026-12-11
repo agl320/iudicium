@@ -1,8 +1,11 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
+import random
 import re
+import time
 from dataclasses import replace
 from typing import Callable
 
@@ -13,10 +16,22 @@ from psycopg2 import pool
 from backend.models import JobPosting
 
 
+logger = logging.getLogger(__name__)
+
+# Connecting can fail briefly (pooler at its client limit while parallel jobs
+# write, a Supabase restart): try again with growing pauses before giving up.
+CONNECT_ATTEMPTS = 6
+CONNECT_BACKOFF_SECONDS = 2.0
+
+
 class JobPostingStore:
     _connection_pool: pool.SimpleConnectionPool | None = None
+    # False: close each connection after use instead of holding it for the
+    # whole run. Parallel poll jobs (one per connector) then only use the
+    # database while they write, which keeps them under the pooler's limit.
+    keep_connections = True
 
-    def __init__(self, database_url: str | None = None) -> None:
+    def __init__(self, database_url: str | None = None, *, create_schema: bool = True) -> None:
         if database_url is None:
             database_url = os.getenv("DATABASE_SESSION_POOLER_URL")
             if not database_url:
@@ -26,7 +41,8 @@ class JobPostingStore:
         self.database_url = database_url
         # create pool if needed
         self.__class__._ensure_pool(self.database_url)
-        self._create_schema()
+        if create_schema:
+            self._create_schema()
 
     @classmethod
     def _ensure_pool(cls, database_url: str) -> None:
@@ -37,18 +53,36 @@ class JobPostingStore:
     def _get_conn(cls):
         if cls._connection_pool is None:
             raise RuntimeError("Connection pool has not been initialized")
-        return cls._connection_pool.getconn()
+        for attempt in range(1, CONNECT_ATTEMPTS + 1):
+            try:
+                return cls._connection_pool.getconn()
+            except psycopg2.OperationalError as exc:
+                if attempt == CONNECT_ATTEMPTS:
+                    raise
+                wait = CONNECT_BACKOFF_SECONDS * 2 ** (attempt - 1) * random.uniform(0.75, 1.25)
+                logger.warning(
+                    "Database connect failed (%s), retry %d/%d in %.0fs",
+                    str(exc).strip().splitlines()[0][:120],
+                    attempt,
+                    CONNECT_ATTEMPTS - 1,
+                    wait,
+                )
+                time.sleep(wait)
+        raise RuntimeError("unreachable")
 
     @classmethod
     def _put_conn(cls, conn) -> None:
         if cls._connection_pool is None:
             return
-        cls._connection_pool.putconn(conn)
+        # (The pool rolls back a connection returned mid-transaction.)
+        cls._connection_pool.putconn(conn, close=not cls.keep_connections)
 
     def _create_schema(self) -> None:
         conn = self.__class__._get_conn()
         try:
             with conn.cursor() as cursor:
+                # Several jobs may start at once: one schema change at a time.
+                cursor.execute("SELECT pg_advisory_xact_lock(hashtext('iudicium.schema'))")
                 cursor.execute("""
                     CREATE TABLE IF NOT EXISTS job_postings (
                         id SERIAL PRIMARY KEY,
